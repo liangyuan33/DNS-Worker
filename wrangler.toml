@@ -1,4 +1,4 @@
-# Cloudflare Worker project name.
+## Cloudflare Worker project name.
 name = "dns-worker"
 # TypeScript entry point for the Worker.
 main = "src/index.ts"

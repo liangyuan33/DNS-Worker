@@ -1,10 +1,12 @@
 import { Context, DNSQuery, ProfileSettings, ResolutionResult } from "../../types";
 import { parseDNSAnswer, rewriteDNSPacketTTL } from "../../utils/dns";
 import { isSafeUrl } from "../../utils/validator";
+import { isForcePqcEnabled } from "../../utils/tlsConfig";
 import { resolveTtlOverride } from "./types";
 import {
   fetchFromUpstream,
   resolveUpstreamEndpoint,
+  resolveNormalizedUpstreamProtocol,
   UpstreamEndpointInfo
 } from "./transport";
 import { applyEcs } from "./ecs";
@@ -81,7 +83,7 @@ export const pipelineResolver = {
       const transportRes = await fetchFromUpstream(endpoint, queryRaw, () => {
         fetchStarted = true;
         track?.("upstream_prepare");
-      });
+      }, isForcePqcEnabled(context.env));
       track?.("upstream_fetch");
 
       const initialParsedAnswers = parseDNSAnswer(transportRes.answer);
@@ -113,6 +115,11 @@ export const pipelineResolver = {
             ? Math.max(10, Math.min(...parsedAnswers.map((a) => a.ttl)))
             : 60;
 
+      const upstreamProtocol = resolveNormalizedUpstreamProtocol(
+        transportRes.diagMethod,
+        rawUpstreamUrl
+      );
+
       recordSuccessAndCache(
         request,
         query,
@@ -124,7 +131,8 @@ export const pipelineResolver = {
         answer,
         minTTL,
         rawUpstreamUrl,
-        ecs
+        ecs,
+        upstreamProtocol
       );
 
       track?.("post_process");
@@ -156,7 +164,8 @@ export const pipelineResolver = {
         e,
         ecs,
         endpoint?.diagTarget,
-        endpoint?.diagMethod
+        endpoint?.diagMethod,
+        resolveNormalizedUpstreamProtocol(endpoint?.diagMethod, rawUpstreamUrl)
       );
     } finally {
       if (queryRaw !== query.raw) {

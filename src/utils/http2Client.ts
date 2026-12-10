@@ -6,6 +6,7 @@
 
 import type { ClientHttp2Session } from 'node:http2';
 import { getAppUserAgent } from '../constants/version';
+import { isNodeRuntime, getPqcTlsOptionsSync, isForcePqcEnabled } from './tlsConfig';
 
 /**
  * Result returned by an HTTP/2 query.
@@ -26,11 +27,7 @@ export interface Http2Response {
  * @returns boolean True if native node:http2 client is available.
  */
 export function isHttp2Supported(): boolean {
-  const isCloudflare =
-    (typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers') ||
-    typeof WebSocketPair !== 'undefined';
-  const isNode = !isCloudflare && typeof process !== 'undefined' && !!process.versions?.node;
-  return isNode;
+  return isNodeRuntime();
 }
 
 /**
@@ -50,29 +47,47 @@ export class Http2SessionPool {
     return this.http2Module;
   }
 
+  private getPoolKey(origin: string, strictPqc: boolean): string {
+    return `${origin}|${strictPqc ? 'strict' : 'pref'}`;
+  }
+
   /**
    * Retrieves an active HTTP/2 session for the given origin or establishes a new one.
    *
    * @param origin - Target origin string (e.g. 'https://dns.quad9.net').
    * @returns Active ClientHttp2Session.
    */
-  public async getSession(origin: string): Promise<ClientHttp2Session> {
-    const existing = this.sessions.get(origin);
+  public async getSession(origin: string, forcePqc?: boolean): Promise<ClientHttp2Session> {
+    const strictPqc = forcePqc ?? isForcePqcEnabled();
+    if (strictPqc && !origin.startsWith('https://')) {
+      throw new Error('FORCE_PQC=true forbids plaintext HTTP/2 DoH upstream connections');
+    }
+
+    const poolKey = this.getPoolKey(origin, strictPqc);
+    const existing = this.sessions.get(poolKey);
     if (existing && !existing.closed && !existing.destroyed) {
       return existing;
     }
 
     const http2 = await this.getHttp2Module();
     const { safeNodeDnsLookup } = await import('./validator');
-    const session = http2.connect(origin, { lookup: safeNodeDnsLookup } as any);
+    let tlsConnectOpts: { ecdhCurve?: string; minVersion?: 'TLSv1.3' } = {};
+    if (origin.startsWith('https://')) {
+      const tlsModule = await import('node:tls');
+      tlsConnectOpts = getPqcTlsOptionsSync(tlsModule, strictPqc);
+    }
+    const session = http2.connect(origin, {
+      lookup: safeNodeDnsLookup,
+      ...tlsConnectOpts
+    } as any);
 
-    session.on('error', (err: Error) => {
+    session.on('error', (_err: Error) => {
       // Evict session from pool on error
-      this.sessions.delete(origin);
+      this.sessions.delete(poolKey);
     });
 
     session.on('close', () => {
-      this.sessions.delete(origin);
+      this.sessions.delete(poolKey);
     });
 
     // Unref socket so it does not prevent Node process termination
@@ -80,7 +95,7 @@ export class Http2SessionPool {
       session.unref();
     }
 
-    this.sessions.set(origin, session);
+    this.sessions.set(poolKey, session);
     return session;
   }
 
@@ -92,9 +107,11 @@ export class Http2SessionPool {
    * @param timeoutMs - Request timeout in milliseconds (default 5000).
    * @returns Promise resolving to the HTTP/2 response.
    */
-  public async request(url: URL, queryRaw: Uint8Array, timeoutMs = 5000): Promise<Http2Response> {
+  public async request(url: URL, queryRaw: Uint8Array, timeoutMs = 5000, forcePqc?: boolean): Promise<Http2Response> {
+    const strictPqc = forcePqc ?? isForcePqcEnabled();
+    const poolKey = this.getPoolKey(url.origin, strictPqc);
     const http2 = await this.getHttp2Module();
-    const session = await this.getSession(url.origin);
+    const session = await this.getSession(url.origin, strictPqc);
 
     return new Promise<Http2Response>((resolve, reject) => {
       let isSettled = false;
@@ -150,7 +167,7 @@ export class Http2SessionPool {
           isSettled = true;
           clearTimeout(timer);
           // If session is unhealthy, remove it from pool
-          this.sessions.delete(url.origin);
+          this.sessions.delete(poolKey);
           reject(err);
         }
       });

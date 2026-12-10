@@ -4,11 +4,23 @@
  */
 
 import assert from "node:assert";
+import fs from "node:fs";
 import http from "node:http";
 import http2 from "node:http2";
+import tls from "node:tls";
 import { resolveUpstreamEndpoint, fetchFromUpstream } from "../src/pipeline/resolver/transport";
 import { isSafeUrl } from "../src/utils/validator";
 import { http2SessionPool, isHttp2Supported } from "../src/utils/http2Client";
+import {
+  PQC_PREFERRED_TLS_GROUPS,
+  PQC_STRICT_TLS_GROUP,
+  resolvePreferredTlsEcdhCurveSync,
+  getPqcTlsOptionsSync,
+  isForcePqcEnabled,
+  supportsOutboundQuic,
+  supportsOutboundHttp3
+} from "../src/utils/tlsConfig";
+import { connectUniversal } from "../src/utils/sockets";
 import { getAppUserAgent, getListFetcherUserAgent, getSystemVersion } from "../src/constants/version";
 
 async function runTests(): Promise<void> {
@@ -28,6 +40,8 @@ async function runTests(): Promise<void> {
   assert.strictEqual(isSafeUrl("https://dns.quad9.net/dns-query"), true);
   assert.strictEqual(isSafeUrl("https://cloudflare-dns.com/dns-query"), true);
   assert.strictEqual(isSafeUrl("https://dns.google/dns-query"), true);
+  assert.strictEqual(isSafeUrl("h3://security.cloudflare-dns.com/dns-query"), true);
+  assert.strictEqual(isSafeUrl("quic://no-ads-malware-typo.freedns.controld.com"), true);
   assert.strictEqual(isSafeUrl("tls://dns.quad9.net"), true);
   assert.strictEqual(isSafeUrl("tcp://9.9.9.11:9953"), true);
   console.log("    ✓ All upstream endpoints validated as safe URLs.");
@@ -65,43 +79,58 @@ async function runTests(): Promise<void> {
   assert.strictEqual(epCf.effectiveUrl, "https://cloudflare-dns.com/dns-query");
   console.log(`    ✓ https://cloudflare-dns.com/dns-query preserved as universal DoH endpoint`);
 
+  const epCfH3 = resolveUpstreamEndpoint("h3://security.cloudflare-dns.com/dns-query");
+  assert.strictEqual(epCfH3.diagMethod, "DoH3");
+  assert.strictEqual(epCfH3.diagTarget, "h3://security.cloudflare-dns.com/dns-query");
+  assert.strictEqual(epCfH3.effectiveUrl, "https://security.cloudflare-dns.com/dns-query");
+  console.log(`    ✓ h3://security.cloudflare-dns.com/dns-query resolved with DoH3 priority`);
+
   // 3. Verify H2 runtime detection
   console.log("\n[3] Verifying runtime HTTP/2 support detection...");
   const h2Available = isHttp2Supported();
   assert.strictEqual(h2Available, true, "HTTP/2 should be natively supported in Node.js environment");
   console.log(`    ✓ isHttp2Supported() = ${h2Available}`);
 
-  // 4. Live query against Quad9 DoH (RFC 8484 §5.2 requiring H2)
-  console.log("\n[4] Testing live DoH query against Quad9 (https://dns.quad9.net/dns-query) via H2...");
+  // 4. Live query against Quad9 DoH (H3 preferred when supported, H2 otherwise)
+  const h3Capable = supportsOutboundHttp3();
+  const assertExpectedDiagMethod = (diagMethod: string | undefined, label: string) => {
+    if (h3Capable) {
+      assert.ok(diagMethod === "H3" || diagMethod === "H2", `${label}: expected H3 or H2, got ${diagMethod}`);
+    } else {
+      assert.strictEqual(diagMethod, "H2", `${label}: must use native HTTP/2 for DoH when HTTP/3 is unavailable`);
+    }
+  };
+
+  console.log(`\n[4] Testing live DoH query against Quad9 (https://dns.quad9.net/dns-query) via ${h3Capable ? 'H3/H2' : 'H2'}...`);
   try {
     const resQuad9 = await fetchFromUpstream(epDnsStandard, sampleQueryRaw);
     assert.ok(resQuad9.answer.length > 0, "Quad9 DoH must return wire answer");
-    assert.strictEqual(resQuad9.diagMethod, "H2", "Must use native HTTP/2 for DoH in Node.js");
-    console.log(`    ✓ Quad9 H2 query succeeded! Latency: ${resQuad9.latency}ms, Answer size: ${resQuad9.answer.length} bytes`);
+    assertExpectedDiagMethod(resQuad9.diagMethod, "Quad9");
+    console.log(`    ✓ Quad9 ${resQuad9.diagMethod} query succeeded! Latency: ${resQuad9.latency}ms, Answer size: ${resQuad9.answer.length} bytes`);
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     console.warn(`    ⚠ Live network test failed or skipped (network dependency):`, errorMsg);
   }
 
-  // 5. Live query against Quad9 ECS DoH (https://dns11.quad9.net/dns-query) via H2
-  console.log("\n[5] Testing live DoH query against Quad9 ECS (https://dns11.quad9.net/dns-query) via H2...");
+  // 5. Live query against Quad9 ECS DoH (https://dns11.quad9.net/dns-query)
+  console.log(`\n[5] Testing live DoH query against Quad9 ECS (https://dns11.quad9.net/dns-query) via ${h3Capable ? 'H3/H2' : 'H2'}...`);
   try {
     const resDns11 = await fetchFromUpstream(epDns11, sampleQueryRaw);
     assert.ok(resDns11.answer.length > 0, "Quad9 ECS DoH must return wire answer");
-    assert.strictEqual(resDns11.diagMethod, "H2", "Must use native HTTP/2 for DoH in Node.js");
-    console.log(`    ✓ Quad9 ECS H2 query succeeded! Latency: ${resDns11.latency}ms, Answer size: ${resDns11.answer.length} bytes`);
+    assertExpectedDiagMethod(resDns11.diagMethod, "Quad9 ECS");
+    console.log(`    ✓ Quad9 ECS ${resDns11.diagMethod} query succeeded! Latency: ${resDns11.latency}ms, Answer size: ${resDns11.answer.length} bytes`);
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     console.warn(`    ⚠ Live network test failed or skipped (network dependency):`, errorMsg);
   }
 
-  // 6. Live query against Cloudflare DoH via H2
-  console.log("\n[6] Testing live DoH query against Cloudflare (https://cloudflare-dns.com/dns-query) via H2...");
+  // 6. Live query against Cloudflare DoH
+  console.log(`\n[6] Testing live DoH query against Cloudflare (https://cloudflare-dns.com/dns-query) via ${h3Capable ? 'H3/H2' : 'H2'}...`);
   try {
     const resCf = await fetchFromUpstream(epCf, sampleQueryRaw);
     assert.ok(resCf.answer.length > 0, "Cloudflare DoH must return wire answer");
-    assert.strictEqual(resCf.diagMethod, "H2", "Must use native HTTP/2 for DoH in Node.js");
-    console.log(`    ✓ Cloudflare H2 query succeeded! Latency: ${resCf.latency}ms, Answer size: ${resCf.answer.length} bytes`);
+    assertExpectedDiagMethod(resCf.diagMethod, "Cloudflare");
+    console.log(`    ✓ Cloudflare ${resCf.diagMethod} query succeeded! Latency: ${resCf.latency}ms, Answer size: ${resCf.answer.length} bytes`);
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     console.warn(`    ⚠ Live network test failed or skipped (network dependency):`, errorMsg);
@@ -158,6 +187,108 @@ async function runTests(): Promise<void> {
     console.log("    ✓ HTTP/2 request to HTTP/1.1-only upstream failed as expected");
   } finally {
     http1Server.close();
+  }
+
+  // 9. Verify PQC-first TLS key exchange negotiation and graceful downgrade
+  console.log("\n[9] Testing PQC-first TLS key exchange negotiation and downgrade fallback...");
+  assert.strictEqual(typeof supportsOutboundQuic(), "boolean");
+  assert.strictEqual(typeof supportsOutboundHttp3(), "boolean");
+  const preferredCurve = resolvePreferredTlsEcdhCurveSync(tls);
+  if (preferredCurve === PQC_PREFERRED_TLS_GROUPS) {
+    const cert = fs.readFileSync("test/fixtures/tls/test_cert.pem");
+    const key = fs.readFileSync("test/fixtures/tls/test_key.pem");
+    const pqcServer = tls.createServer({ cert, key, ecdhCurve: preferredCurve }, () => {});
+    const classicServer = tls.createServer({ cert, key, ecdhCurve: "X25519" }, () => {});
+    await Promise.all([
+      new Promise<void>((resolve) => pqcServer.listen(0, "127.0.0.1", resolve)),
+      new Promise<void>((resolve) => classicServer.listen(0, "127.0.0.1", resolve))
+    ]);
+    const pqcPort = (pqcServer.address() as any).port;
+    const classicPort = (classicServer.address() as any).port;
+    const connectAndInspect = (port: number) =>
+      new Promise<{ protocol: string | null; groupName?: string }>((resolve, reject) => {
+        const sock = tls.connect(
+          { host: "127.0.0.1", port, ca: cert, servername: "test.dns.local", rejectUnauthorized: true, ecdhCurve: preferredCurve },
+          () => {
+            const info = sock.getEphemeralKeyInfo() as { name?: string } | null;
+            const res = { protocol: sock.getProtocol(), groupName: info?.name };
+            sock.end();
+            resolve(res);
+          }
+        );
+        sock.on("error", reject);
+      });
+    try {
+      const isBun = Boolean((process.versions as Record<string, string | undefined>).bun);
+      const negotiatedPqc = await connectAndInspect(pqcPort);
+      assert.strictEqual(negotiatedPqc.protocol, "TLSv1.3");
+      if (!isBun || negotiatedPqc.groupName !== undefined) {
+        assert.strictEqual(negotiatedPqc.groupName, "X25519MLKEM768", "PQC hybrid group X25519MLKEM768 must be negotiated first");
+      }
+      const negotiatedFallback = await connectAndInspect(classicPort);
+      assert.strictEqual(negotiatedFallback.protocol, "TLSv1.3");
+      if (!isBun || negotiatedFallback.groupName !== undefined) {
+        assert.strictEqual(negotiatedFallback.groupName, "X25519", "Non-PQC peer must gracefully downgrade to X25519");
+      }
+      console.log(`    ✓ PQC TLS handshake negotiated ${negotiatedPqc.groupName ?? 'TLSv1.3/PQC'} and downgraded cleanly for classic peer (${negotiatedFallback.groupName ?? 'TLSv1.3/X25519'})`);
+    } finally {
+      pqcServer.close();
+      classicServer.close();
+    }
+  } else {
+    console.log(`    ✓ Runtime OpenSSL fell back safely to ${preferredCurve}`);
+  }
+
+  // 10. Verify FORCE_PQC strict enforcement (rejects plaintext upstreams & non-PQC TLS peers)
+  console.log("\n[10] Testing FORCE_PQC strict enforcement...");
+  assert.strictEqual(isForcePqcEnabled({ FORCE_PQC: true }), true);
+  assert.strictEqual(isForcePqcEnabled({ FORCE_PQC: "1" }), true);
+  assert.strictEqual(isForcePqcEnabled({ FORCE_PQC: "false" }), false);
+  await assert.rejects(
+    fetchFromUpstream(resolveUpstreamEndpoint("tcp://1.1.1.1:53"), sampleQueryRaw, undefined, true),
+    /FORCE_PQC=true/
+  );
+  await assert.rejects(
+    connectUniversal({ hostname: "1.1.1.1", port: 53, secureTransport: "off", forcePqc: true }),
+    /FORCE_PQC=true/
+  );
+
+  if (preferredCurve === PQC_PREFERRED_TLS_GROUPS) {
+    const strictOpts = getPqcTlsOptionsSync(tls, true);
+    assert.strictEqual(strictOpts.ecdhCurve, PQC_STRICT_TLS_GROUP);
+    assert.strictEqual(strictOpts.minVersion, "TLSv1.3");
+    const cert = fs.readFileSync("test/fixtures/tls/test_cert.pem");
+    const key = fs.readFileSync("test/fixtures/tls/test_key.pem");
+    const strictServer = tls.createServer({ cert, key, ...strictOpts }, () => {});
+    const classicOnlyServer = tls.createServer({ cert, key, ecdhCurve: "X25519" }, () => {});
+    await Promise.all([
+      new Promise<void>((resolve) => strictServer.listen(0, "127.0.0.1", resolve)),
+      new Promise<void>((resolve) => classicOnlyServer.listen(0, "127.0.0.1", resolve))
+    ]);
+    const strictPort = (strictServer.address() as any).port;
+    const classicOnlyPort = (classicOnlyServer.address() as any).port;
+    const dialTls = (port: number, opts: tls.ConnectionOptions) =>
+      new Promise<string | undefined>((resolve, reject) => {
+        const sock = tls.connect({ host: "127.0.0.1", port, ca: cert, servername: "test.dns.local", ...opts }, () => {
+          const info = sock.getEphemeralKeyInfo() as { name?: string } | null;
+          sock.end();
+          resolve(info?.name);
+        });
+        sock.on("error", reject);
+      });
+    try {
+      const isBun = Boolean((process.versions as Record<string, string | undefined>).bun);
+      const okGroup = await dialTls(strictPort, strictOpts);
+      if (!isBun || okGroup !== undefined) {
+        assert.strictEqual(okGroup, "X25519MLKEM768");
+      }
+      await assert.rejects(dialTls(strictPort, { ecdhCurve: "X25519" }), "Strict PQC server must reject classic client");
+      await assert.rejects(dialTls(classicOnlyPort, strictOpts), "Strict PQC client must reject classic server");
+      console.log("    ✓ FORCE_PQC strictly enforced X25519MLKEM768 on inbound & outbound TLS and blocked plaintext upstreams");
+    } finally {
+      strictServer.close();
+      classicOnlyServer.close();
+    }
   }
 
   // Clean up pooled H2 sessions

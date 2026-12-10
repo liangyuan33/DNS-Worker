@@ -93,8 +93,8 @@ export class SizeCappedMap<K, V> extends Map<K, V> {
 }
 
 // --- L1 Memory Cache (Isolate 全局，容量硬性限制) ---
-// 布隆过滤器占用较大（每个 ~2.4MB），限制最多缓存 3 个 Profile，内存硬顶为 ~7.2MB，规避 GC 抖动崩溃
-export const bloomMemoryMap = new SizeCappedMap<string, { bloom: BloomFilter; ts: number }>(3);
+// 布隆过滤器占用较大（5M @ p=0.0001 约 ~12MB），限制最多缓存 2 个 Profile，内存硬顶约 ~24MB
+export const bloomMemoryMap = new SizeCappedMap<string, { bloom: BloomFilter; ts: number }>(2);
 
 // 基础配置体积较小，允许缓存 200 个 Profile
 export const configCache = new SizeCappedMap<string, ConfigCacheEntry>(200);
@@ -117,6 +117,21 @@ export const dnsCache = new SizeCappedMap<string, DnsCacheEntry>(
 let lastDnsSweepAt = 0;
 
 const CACHE_KEY_TEXT_ENCODER = new TextEncoder();
+
+let cacheKeyIsolateSalt: string | null = null;
+
+/**
+ * Lazily generates an isolate-ephemeral 128-bit random salt inside request/handler scope
+ * so cached DNS domain digests cannot be precomputed offline while complying with Cloudflare
+ * Workers' restriction against `crypto.getRandomValues()` in top-level module scope.
+ */
+function getCacheKeyIsolateSalt(): string {
+  if (cacheKeyIsolateSalt !== null) return cacheKeyIsolateSalt;
+  const saltBytes = new Uint8Array(16);
+  crypto.getRandomValues(saltBytes);
+  cacheKeyIsolateSalt = Array.from(saltBytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return cacheKeyIsolateSalt;
+}
 
 interface NodeCryptoBuiltin {
   createHash: (algorithm: string) => {
@@ -181,7 +196,9 @@ export function computeDnsCacheKeySync(
   const nodeCrypto = getNodeCryptoSync();
   if (!nodeCrypto) return null;
 
-  const raw = CACHE_KEY_TEXT_ENCODER.encode(`${profileId}\0${domain.toLowerCase()}\0${recordType}\0${variantKey}`);
+  const raw = CACHE_KEY_TEXT_ENCODER.encode(
+    `${getCacheKeyIsolateSalt()}\0${profileId}\0${domain.toLowerCase()}\0${recordType}\0${variantKey}`
+  );
   try {
     return nodeCrypto.createHash("sha256").update(raw).digest("hex");
   } finally {
@@ -190,7 +207,7 @@ export function computeDnsCacheKeySync(
 }
 
 /**
- * Computes an opaque SHA-256 digest key for the Worker in-memory DNS cache so
+ * Computes an opaque salted SHA-256 digest key for the Worker in-memory DNS cache so
  * plaintext queried domain names are not retained as enumerable Map keys.
  */
 export async function computeDnsCacheKey(
@@ -202,7 +219,9 @@ export async function computeDnsCacheKey(
   const syncDigest = computeDnsCacheKeySync(profileId, domain, recordType, variantKey);
   if (syncDigest !== null) return syncDigest;
 
-  const raw = CACHE_KEY_TEXT_ENCODER.encode(`${profileId}\0${domain.toLowerCase()}\0${recordType}\0${variantKey}`);
+  const raw = CACHE_KEY_TEXT_ENCODER.encode(
+    `${getCacheKeyIsolateSalt()}\0${profileId}\0${domain.toLowerCase()}\0${recordType}\0${variantKey}`
+  );
   try {
     const digest = await crypto.subtle.digest("SHA-256", raw);
     const bytes = new Uint8Array(digest);

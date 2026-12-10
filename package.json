@@ -1,6 +1,6 @@
 {
   "name": "dns-worker",
-  "version": "1.3.9",
+  "version": "1.3.10",
   "private": false,
   "description": "Privacy-first DNS & DoH Resolver with modern Web Dashboard, built for Cloudflare Workers & Node.js",
   "main": "./dist/serverfull.mjs",
@@ -22,8 +22,8 @@
     "predev": "npm run db:generate-migrations",
     "dev": "npm run db:migrate:dev && concurrently \"npm run ui:dev\" \"wrangler dev\"",
     "start": "npm run build && wrangler dev",
-    "start:serverfull": "npm run build:serverfull && node --enable-source-maps --max-semi-space-size=64 --turbo-fast-api-calls dist/serverfull.mjs",
-    "serverfull": "npm run build:serverfull && node --enable-source-maps --max-semi-space-size=64 --turbo-fast-api-calls dist/serverfull.mjs",
+    "start:serverfull": "npm run build:serverfull && tsx scripts/start-serverfull.ts",
+    "serverfull": "npm run build:serverfull && tsx scripts/start-serverfull.ts",
     "build:serverfull": "npm run db:generate-migrations && npm run ui:build && npx esbuild src/serverfull/index.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist/serverfull.mjs --banner:js=\"#!/usr/bin/env node\" --external:node:sqlite --minify --sourcemap --tree-shaking=true --legal-comments=none",
     "prepublishOnly": "npm run build:serverfull",
     "service-create:linux": "tsx scripts/create-linux-service.ts",
@@ -88,19 +88,19 @@
     "url": "https://github.com/Oppidi/DNS-Worker/issues"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261202.1",
+    "@cloudflare/workers-types": "^5.20261208.1",
     "@types/node": "^26.6.11",
     "concurrently": "^10.1.0",
-    "oxlint": "^1.96.0",
+    "oxlint": "^1.97.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "wrangler": "^4.171.0"
+    "wrangler": "^4.172.1"
   },
   "overrides": {
     "esbuild": "^0.28.1",
     "undici": "^7.30.1"
   },
   "dependencies": {
-    "@noble/post-quantum": "^0.7.1"
+    "@noble/post-quantum": "^0.8.0"
   }
 }

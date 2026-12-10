@@ -72,6 +72,9 @@ export interface WorkerMessageRequest {
   id: string;
   type:
     | 'INIT'
+    | 'SWITCH_TO_MEMORY'
+    | 'SET_CIPHERTEXT_MODE'
+    | 'CLEAR_EPHEMERAL_PLAINTEXT'
     | 'SYNC_BATCH'
     | 'UPDATE_WATERMARK_BOUNDS'
     | 'UPDATE_LOGS_BATCH'
@@ -103,6 +106,7 @@ export interface WorkerMessageResponse<T = unknown> {
 export interface SyncBatchPayload {
   profileId: string;
   logs: WorkerLogEntry[];
+  decryptedLogs?: WorkerLogEntry[];
   minTimestamp?: number;
   maxTimestamp?: number;
 }
@@ -130,8 +134,11 @@ export interface UpdateLogsBatchPayload {
 export interface GetEncryptedLogsPayload {
   profileId: string;
   limit?: number;
+  since?: number;
+  until?: number;
   beforeTimestamp?: number;
   beforeId?: number;
+  excludeCachedInMemory?: boolean;
 }
 
 /**
@@ -202,6 +209,8 @@ export interface WorkerAnalyticsResult {
 export interface WorkerStorageInfo {
   totalRows: number;
   isOpfs: boolean;
+  ciphertextAtRest: boolean;
+  ephemeralPlaintextRows: number;
   profileStats: {
     profile_id: string;
     count: number;
@@ -210,10 +219,20 @@ export interface WorkerStorageInfo {
   }[];
 }
 
+export interface InitDbPayload {
+  memoryOnly?: boolean;
+  ciphertextAtRest?: boolean;
+}
+
+export interface SetCiphertextModePayload {
+  enabled: boolean;
+}
+
 /**
  * Result of database initialization.
  */
 export interface InitResult {
   ready: boolean;
   isOpfs: boolean;
+  ciphertextAtRest: boolean;
 }

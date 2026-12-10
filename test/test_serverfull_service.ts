@@ -46,9 +46,15 @@ import {
   getCertbotDiagnosticOptions
 } from '../src/serverfull/cert';
 import { resolveUpstreamEndpoint } from '../src/pipeline/resolver/transport';
+import {
+  PQC_PREFERRED_TLS_GROUPS,
+  FALLBACK_TLS_GROUPS,
+  resolvePreferredTlsEcdhCurveSync,
+  applyDefaultNodePqcTlsPolicy
+} from '../src/utils/tlsConfig';
 import { buildCloudflareEchConfig, setActiveCfEchConfig, getActiveCfEchConfig } from '../src/utils/ech';
 
-function runServiceUnitTests(): void {
+async function runServiceUnitTests(): Promise<void> {
   console.log('>>> [TEST] Starting Modular Service Provider Unit Tests (SRP)...');
 
   // 1. Test Environment and Privilege Utilities
@@ -77,7 +83,47 @@ function runServiceUnitTests(): void {
   if (rootDetails.user !== 'root' || (process.platform === 'linux' && rootDetails.workDir !== '/root')) {
     throw new Error(`Unexpected rootDetails: ${JSON.stringify(rootDetails)}`);
   }
-  console.log('   ✓ getServiceExecDetails passed.');
+
+  // Deterministic Bun-priority & Node fallback verification for service installer
+  const linuxBunService = getServiceExecDetails('dnsadmin', {
+    env: {},
+    versions: { node: '26.7.0' },
+    platform: 'linux',
+    execPath: '/usr/local/bin/node',
+    scriptPath: '/opt/dns-worker/dist/serverfull.mjs',
+    scriptExists: true,
+    probeBinary: (rt) => (rt === 'bun' ? { executable: 'bun', version: '1.4.5', compatible: true } : null),
+  });
+  if (linuxBunService.execCmd !== 'bun /opt/dns-worker/dist/serverfull.mjs') {
+    throw new Error(`Expected Linux service installer to prefer Bun, got: ${linuxBunService.execCmd}`);
+  }
+
+  const linuxForcedNodeService = getServiceExecDetails('dnsadmin', {
+    env: { DNS_WORKER_RUNTIME: 'node' },
+    versions: { node: '26.7.0', bun: '1.4.5' },
+    platform: 'linux',
+    execPath: '/home/dnsadmin/.bun/bin/bun',
+    scriptPath: '/opt/dns-worker/dist/serverfull.mjs',
+    scriptExists: true,
+    probeBinary: (rt) => (rt === 'node' ? { executable: 'node', version: '26.7.0', compatible: true } : null),
+  });
+  if (linuxForcedNodeService.execCmd !== 'node --experimental-quic /opt/dns-worker/dist/serverfull.mjs') {
+    throw new Error(`Expected forced-Node Linux service cmd with --experimental-quic, got: ${linuxForcedNodeService.execCmd}`);
+  }
+
+  const winBunService = getServiceExecDetails(undefined, {
+    env: {},
+    versions: { node: '26.7.0' },
+    platform: 'win32',
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    scriptPath: 'C:\\dns-worker\\dist\\serverfull.mjs',
+    scriptExists: true,
+    probeBinary: (rt) => (rt === 'bun' ? { executable: 'C:\\Users\\test\\.bun\\bin\\bun.exe', version: '1.4.5', compatible: true } : null),
+  });
+  if (!winBunService.execCmd.includes('bun.exe') || winBunService.execCmd.includes('--experimental-quic')) {
+    throw new Error(`Expected Windows service installer to prefer Bun without --experimental-quic, got: ${winBunService.execCmd}`);
+  }
+  console.log('   ✓ getServiceExecDetails passed (including Bun-first & Node fallback assertions).');
 
   // 3. Test Linux systemd Unit Generator
   console.log('3. Testing generateSystemdUnit...');
@@ -319,7 +365,24 @@ function runServiceUnitTests(): void {
   if (doqEp.diagMethod !== 'DoQ' || doqEp.diagTarget !== 'quic://1.1.1.1:853') {
     throw new Error(`resolveUpstreamEndpoint failed for doq://, got: ${JSON.stringify(doqEp)}`);
   }
-  console.log('   ✓ ECH, HTTP/3, and DoQ configuration & transport verified.');
+  const h3Ep = resolveUpstreamEndpoint('h3://security.cloudflare-dns.com/dns-query');
+  if (
+    h3Ep.diagMethod !== 'DoH3' ||
+    h3Ep.diagTarget !== 'h3://security.cloudflare-dns.com/dns-query' ||
+    h3Ep.effectiveUrl !== 'https://security.cloudflare-dns.com/dns-query'
+  ) {
+    throw new Error(`resolveUpstreamEndpoint failed for h3://, got: ${JSON.stringify(h3Ep)}`);
+  }
+  const appliedCurve = await applyDefaultNodePqcTlsPolicy();
+  const tls = await import('node:tls');
+  const probedCurve = resolvePreferredTlsEcdhCurveSync(tls);
+  if (appliedCurve !== probedCurve) {
+    throw new Error(`Expected applyDefaultNodePqcTlsPolicy (${appliedCurve}) to match probed curve (${probedCurve})`);
+  }
+  if (probedCurve !== PQC_PREFERRED_TLS_GROUPS && probedCurve !== FALLBACK_TLS_GROUPS) {
+    throw new Error(`Unexpected TLS curve policy: ${probedCurve}`);
+  }
+  console.log(`   ✓ ECH, HTTP/3, DoQ, and PQC TLS (${probedCurve}) configuration & transport verified.`);
 
   // 13. Testing ServiceAction enable/disable support
   console.log('13. Testing ServiceAction enable/disable support...');
@@ -336,4 +399,7 @@ function runServiceUnitTests(): void {
   console.log('======================================================');
 }
 
-runServiceUnitTests();
+runServiceUnitTests().catch((err) => {
+  console.error('Service unit tests failed:', err);
+  process.exit(1);
+});

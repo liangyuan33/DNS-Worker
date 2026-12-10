@@ -63,21 +63,27 @@ export function useE2eeStatus({
     (status?.userPasskeyCount || 0) > 0;
   const isLogsE2eeEnabled = Boolean(status?.enabled);
 
-  const isPqc = useMemo(() => {
-    if (!status?.publicKey) return false;
+  const keyAlg = useMemo<"ML-KEM-1024" | "P256-MLKEM768" | "ECDH-P256">(() => {
+    if (!status?.publicKey) return "ECDH-P256";
     try {
-      const parsed = JSON.parse(status.publicKey);
-      return parsed.alg === "P256-MLKEM768" || Boolean(parsed.pqc_pk);
+      const parsed = JSON.parse(status.publicKey) as { alg?: string; pqc_pk?: string };
+      if (parsed.alg === "ML-KEM-1024") return "ML-KEM-1024";
+      if (parsed.alg === "P256-MLKEM768" || Boolean(parsed.pqc_pk)) return "P256-MLKEM768";
+      return "ECDH-P256";
     } catch {
-      return false;
+      return "ECDH-P256";
     }
   }, [status?.publicKey]);
+
+  const isCnsa2 = keyAlg === "ML-KEM-1024";
+  const isPqc = isCnsa2 || keyAlg === "P256-MLKEM768";
 
   const handleToggleLogs = async (checked: boolean) => {
     if (checked) {
       setProcessing(true);
       try {
         await e2ee.enableUserE2ee();
+        await localDb.setCiphertextAtRestMode(true);
         toasterRef.current?.show({
           message: t("account.e2ee.enableSuccess"),
           intent: Intent.SUCCESS,
@@ -104,6 +110,7 @@ export function useE2eeStatus({
     setProcessing(true);
     try {
       await e2ee.disableUserE2ee();
+      await localDb.setCiphertextAtRestMode(false);
       toasterRef.current?.show({
         message: t("account.e2ee.disableSuccess"),
         intent: Intent.WARNING,
@@ -126,7 +133,7 @@ export function useE2eeStatus({
 
   const handleLockDevice = () => {
     e2ee.clearStorage();
-    void localDb.clearAll();
+    void localDb.clearEphemeralPlaintext();
     if (typeof window !== "undefined" && "caches" in window) {
       void caches.delete("dns-worker-logs-v1").catch(() => {});
       void caches.delete("dns-worker-icons-v2").catch(() => {});
@@ -147,6 +154,8 @@ export function useE2eeStatus({
     isUnlocked,
     setIsUnlocked,
     isPqc,
+    keyAlg,
+    isCnsa2,
     isLogsE2eeEnabled,
     hasPasskey,
     loadStatus,

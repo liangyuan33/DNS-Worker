@@ -76,7 +76,8 @@
     "groupPreferences": "Параметры",
     "manage": "Управление",
     "collections": "Коллекции",
-    "selectProfileFirst": "Пожалуйста, сначала выберите профиль"
+    "selectProfileFirst": "Пожалуйста, сначала выберите профиль",
+    "userDocs": "Документация"
   },
   "theme": {
     "light": "Светлая",
@@ -620,6 +621,8 @@
     "noListsDesc": "Вы еще не подписались ни на один список.",
     "tableUrl": "URL списка",
     "tableLastSync": "Последняя синхронизация",
+    "tableNextSync": "Следующая синхронизация",
+    "nextSyncPending": "Ожидание",
     "tableStatus": "Статус",
     "tableOps": "Опции",
     "neverSynced": "Никогда",
@@ -1177,6 +1180,8 @@
     "migrationCompletedDesc": "Все миграции схемы ({{total}}) применены. Структура базы данных актуальна.",
     "migrationPendingDesc": "Применено {{applied}} из {{total}} миграций. Ожидает выполнения: {{pending}}.",
     "lastAppliedMigration": "Последняя примененная миграция",
+    "nextCleanupTime": "Следующая очистка",
+    "nextCleanupPending": "Ожидание",
     "runMigration": "Выполнить миграции",
     "runningMigration": "Выполняется миграция...",
     "migrationSuccess": "Миграция базы данных успешно завершена. Применено изменений: {{count}}.",
